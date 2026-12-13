@@ -5,8 +5,14 @@ import re
 import sys
 
 from .calendar import CalendarInput, convert_calendar, library_identity
-from .contracts import SourceManifest
+from .contracts import SourceManifest, utc_datetime
 from .errors import SazuError, require
+from .pillars import (
+    JieBoundary,
+    calculate_birth_candidates,
+    calculate_calendar_birth_candidates,
+    compare_rulesets,
+)
 from .serde import canonical_json, parse_request
 from .solar_terms import normalize_reference_record
 from .term_clock import generate_reviewed_terms
@@ -32,6 +38,51 @@ def _time(value):
     return time.fromisoformat(value)
 
 
+def _utc_datetime(value):
+    require(type(value) is str and 'T' in value)
+    dt = datetime.fromisoformat(value)
+    require(utc_datetime(dt))
+    return dt
+
+
+def _time_options(data: dict) -> dict:
+    parsed = dict(data)
+    if 'local_time' in parsed:
+        parsed['local_time'] = _time(parsed['local_time'])
+    if 'end_local' in parsed:
+        require(type(parsed['end_local']) is str and 'T' in parsed['end_local'])
+        parsed['end_local'] = datetime.fromisoformat(parsed['end_local'])
+    return parsed
+
+
+def _time_input(value) -> TimeInput:
+    _fields(value, ('local_date', 'zone', 'precision'),
+            ('local_time', 'end_local', 'start_inclusive', 'end_inclusive', 'fold'))
+    data = _time_options(value)
+    data['local_date'] = _date(data['local_date'])
+    return TimeInput(**data)
+
+
+def _jie_edges(value) -> tuple[JieBoundary, ...]:
+    require(type(value) is list and 3 <= len(value) <= 72)
+    edges = []
+    required = ('event_year', 'term_id', 'instant_utc', 'source_sha256',
+                'ephemeris_model_id', 'clock_model_id', 'clock_status')
+    for item in value:
+        _fields(item, required, ('production_authorized',))
+        require(item.get('production_authorized', False) is False)
+        edges.append(JieBoundary(
+            event_year=item['event_year'],
+            term_id=item['term_id'],
+            instant_utc=_utc_datetime(item['instant_utc']),
+            source_sha256=item['source_sha256'],
+            ephemeris_model_id=item['ephemeris_model_id'],
+            clock_model_id=item['clock_model_id'],
+            clock_status=item['clock_status'],
+        ))
+    return tuple(edges)
+
+
 def _manifest(value):
     fields = ('source_id','provider','version','url','sha256','size_bytes','acquired_at',
               'coverage_start','coverage_end','clock','precision','rights_status',
@@ -51,16 +102,38 @@ def dispatch(command: str, request: dict):
         _fields(request, ('kind','year','month','day'), ('leap',))
         return convert_calendar(CalendarInput(**request))
     if command == 'normalize-time':
-        _fields(request, ('local_date','zone','precision'),
-                ('local_time','end_local','start_inclusive','end_inclusive','fold'))
-        data = dict(request)
-        data['local_date'] = _date(data['local_date'])
-        if 'local_time' in data:
-            data['local_time'] = _time(data['local_time'])
-        if 'end_local' in data:
-            require(type(data['end_local']) is str and 'T' in data['end_local'])
-            data['end_local'] = datetime.fromisoformat(data['end_local'])
-        return normalize_time(TimeInput(**data))
+        return normalize_time(_time_input(request))
+    if command == 'pillars':
+        _fields(request, ('jie_edges', 'ruleset_id'), ('time_input', 'calendar_input'))
+        require(('time_input' in request) != ('calendar_input' in request))
+        edges = _jie_edges(request['jie_edges'])
+        if 'time_input' in request:
+            return calculate_birth_candidates(_time_input(request['time_input']),
+                                              edges, request['ruleset_id'])
+        cal_raw = request['calendar_input']
+        _fields(cal_raw, ('kind', 'year', 'month', 'day', 'zone', 'precision'),
+                ('leap', 'local_time', 'end_local', 'start_inclusive', 'end_inclusive', 'fold'))
+        cal_fields = {k: cal_raw[k] for k in ('kind', 'year', 'month', 'day', 'leap')
+                      if k in cal_raw}
+        opts = _time_options({k: cal_raw[k] for k in ('local_time', 'end_local',
+                              'start_inclusive', 'end_inclusive', 'fold') if k in cal_raw})
+        return calculate_calendar_birth_candidates(
+            CalendarInput(**cal_fields),
+            cal_raw['zone'],
+            cal_raw['precision'],
+            edges,
+            request['ruleset_id'],
+            **opts,
+        )
+    if command == 'compare-rulesets':
+        _fields(request, ('instant_utc', 'zone', 'jie_edges'), ('rulesets',))
+        instant_utc = _utc_datetime(request['instant_utc'])
+        edges = _jie_edges(request['jie_edges'])
+        if 'rulesets' in request:
+            require(type(request['rulesets']) is list and bool(request['rulesets']))
+            return compare_rulesets(instant_utc, request['zone'], edges,
+                                    tuple(request['rulesets']))
+        return compare_rulesets(instant_utc, request['zone'], edges)
     if command == 'reference-term':
         _fields(request, ('record','manifest'))
         return normalize_reference_record(request['record'], _manifest(request['manifest']))

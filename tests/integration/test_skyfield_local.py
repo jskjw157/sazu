@@ -69,3 +69,29 @@ def test_reviewed_generator_and_cli_keep_clock_status(tmp_path):
     assert result['ok'] and result['production_authorized'] is False
     assert len(result['result'])==24
     assert all(t['clock']['status']=='historical_utc' for t in result['result'])
+
+
+@pytest.mark.skipif(not os.environ.get('SAZU_KERNEL'),reason='Local JPL kernel not provisioned')
+def test_s1_reviewed_terms_bridge_to_s2_pillars():
+    """Real kernel S1->S2 bridge around 2024 입춘; research-only, not official approval."""
+    from sazu.pillars import (
+        RULESET_MIDNIGHT,
+        calculate_birth_candidates,
+        jie_edges_from_reviewed,
+    )
+    from sazu.temporal import TimeInput
+    from sazu.term_clock import generate_reviewed_terms
+
+    kernel=Path(os.environ['SAZU_KERNEL'])
+    expected_hash='c1c7feeab882263fc493a9d5a5b2ddd71b54826cdf65d8d17a76126b260a49f2'
+    assert hashlib.sha256(kernel.read_bytes()).hexdigest()==expected_hash
+    m=SourceManifest('jpl-de440s','JPL','DE440s',
+      'https://naif.jpl.nasa.gov/pub/naif/generic_kernels/spk/planets/de440s.bsp',
+      expected_hash,kernel.stat().st_size,datetime(2026,10,22,tzinfo=UTC),date(1850,1,1),date(2149,1,1),
+      'TDB','computed','unreviewed','https://naif.jpl.nasa.gov/naif/rules.html',('jpl-de440s',),'v1')
+    terms=generate_reviewed_terms(2023,kernel,m)+generate_reviewed_terms(2024,kernel,m)
+    edges=jie_edges_from_reviewed(terms)
+    res=calculate_birth_candidates(TimeInput(date(2024,2,4),'Asia/Seoul','unknown'),edges,RULESET_MIDNIGHT)
+    assert res.production_authorized is False
+    assert res.certainty.year_fixed is False and res.certainty.month_fixed is False
+    assert any(t.kind=='jie_boundary' for t in res.transitions_crossed)
